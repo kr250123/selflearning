@@ -1,0 +1,415 @@
+Check Risk Manager asks the existing core-adapter service for customer details before it sends the risk request to Alloy, and the core-adapter calls the institution’s Core. Each tenant has a config file with its Core base URL and path, so a new institution with a compatible REST API needs configuration, not code.
+
+The debit card number reaches the core-adapter encrypted, and the core-adapter decrypts it just before calling the Core. **Debit card is the primary lookup key**, because it identifies the actual cardholder. Decrypting it also puts the core-adapter in PCI DSS scope.
+
+## Where it fits
+
+The lookup adds steps 1a to 1e between steps 1 and 2 of the proposed check flow. The core-adapter fills the role of the Core Banking Adapter on the “How It Works - ATM” slide. The ATM, TellerNow and Alloy call sequence stays the same. The risk request must carry the encrypted card number, and the Alloy request gains customer details.
+
+**[Insert image here: core-customer-lookup-sequence.png]**
+
+The lookup is read-only. Posting to the Core (step 8) and the X9 batch flow are unchanged.
+
+## Lookup keys
+
+The core-adapter uses the first key in the tenant’s `lookupOrder` that is present in the request. A key counts as present only when all its fields, listed under Contract, have a value, so a name alone is never used.
+
+| Key | What the Core needs | Identifies one customer? | In the ATM request today? | Use |
+| --- | --- | --- | --- | --- |
+| Debit card | The full card number, decrypted by the core-adapter | Yes, the actual cardholder | Masked only; the encrypted number must be added | Primary |
+| Account number | Account number, plus account type if the Core requires it | Yes, except joint accounts | `Account` is sent; its content needs confirming | Used when there is no card |
+| Customer or member number | The number itself | Yes | No | Used when a channel has it |
+| First and last name | Name plus date of birth or phone number | No | No | Teller only, never name alone |
+
+- **Debit card:** the core-adapter accepts only an encrypted number. It rejects a clear one, and a masked one, because many cards share the same first 6 and last 4 digits.
+- **Joint accounts:** an account lookup can return several holders. Check Risk Manager uses the one marked as primary owner, who may not be the person at the ATM, and treats the result as ambiguous if none is marked. Only a card lookup identifies the depositor.
+
+## Tenant configuration
+
+There is one config file per tenant per environment, read by the core-adapter. It holds one base URL and one path, and every search goes to that address.
+
+**Assumption:** each Core takes all customer searches at a single path and works out the search type from the field that is filled. This is still to be confirmed. If a Core uses separate paths, add an optional path per lookup key; the rest of the design stays the same.
+
+```json
+{
+  "tenantId": "fi-001",
+  "core": {
+    "enabled": true,
+    "adapter": "GENERIC_REST",
+    "baseUrl": "https://core-api.fi-001.example.com",
+    "path": "/v1/customers/search",
+    "auth": {
+      "type": "OAUTH2_CLIENT_CREDENTIALS",
+      "tokenUrl": "https://auth.fi-001.example.com/oauth2/token",
+      "scope": "customers.read",
+      "credentialRef": "secrets/fi-001/core-api"
+    },
+    "lookupOrder": ["DEBIT_CARD", "ACCOUNT_NUMBER", "NAME"],
+    "responseMapping": {
+      "matches": "$.customers",
+      "customer.id": "$.id",
+      "customer.firstName": "$.name.first",
+      "customer.lastName": "$.name.last",
+      "relationship": "$.role"
+    },
+    "connectTimeoutMs": 500,
+    "totalTimeoutMs": 2000,
+    "maxRetries": 1
+  }
+}
+```
+
+| Field | Purpose |
+| --- | --- |
+| `baseUrl` | Scheme and host of the tenant’s Core API, HTTPS only, no trailing slash |
+| `path` | Search path appended to `baseUrl`; starts with `/`; always called with POST |
+| `lookupOrder` | Which lookup key to use first when a request has more than one |
+| `requestMapping` | Optional, for a Core with different request field names, for example `"debitCardNumber": "cardNo"` |
+| `responseMapping` | Maps this Core’s response to the contract and drops every unmapped field; `matches` is the result list, other paths are relative to one match |
+| `adapter` | `GENERIC_REST`, or a named adapter for a Core that is not plain REST and JSON |
+| `auth.credentialRef` | Pointer to the secret store; the credential itself is never in config |
+| `totalTimeoutMs` | Limit for the whole lookup, including the retry |
+
+The base URL and path alone are not enough: Cores differ in field names, authentication and response shape, so the mappings carry those differences. The timeout values are starting points to tune against real Core latency.
+
+### Adding a tenant
+
+1. Store the Core credential in the secret store.
+2. Add the host to the outbound allow-list.
+3. Create the config file with `enabled: false`. The pipeline validates it: HTTPS, known adapter, a path, and only known keys in `lookupOrder`.
+4. Run a test lookup against the Core’s test environment.
+5. Set `enabled: true`. Setting it back to `false` turns the lookup off without a deployment.
+
+### How the core-adapter reads the config
+
+The core-adapter loads the files into memory at startup and checks for changes on a timer. It never reads a file while handling a request.
+
+1. **Store:** keep the files in Git, for example `core-tenants/<environment>/<tenantId>.json`. Pull requests give the second approval and the audit trail.
+2. **Deliver:** the pipeline validates each file, then publishes it to the core-adapter as a read-only mounted file.
+3. **Load:** at startup, the core-adapter reads and validates every file into a map keyed by `tenantId`. An invalid file disables that tenant only and raises an alert.
+4. **Reload:** every 60 seconds, it validates any changed file and swaps it in. If the new version is invalid, it keeps the last good one.
+5. **Use:** each request finds its config by the tenant ID in its access token. The secret behind `credentialRef` comes from the secret store, never from the file.
+
+On Kubernetes, the files can be a ConfigMap mounted as a directory. Avoid `subPath` mounts and environment variables, because [running pods do not receive updates through either](https://kubernetes.io/docs/concepts/configuration/configmap/). A ConfigMap holds at most 1 MiB, so split the tenants across several if needed.
+
+If operations staff must edit config without Git, replace steps 1 and 2 with a database table. Validation, reload and use stay the same.
+
+### Adding a new Core
+
+A new Core with a JSON REST API and a single search path needs configuration only. Anything else needs one adapter class. Check Risk Manager does not change in either case, because the contract stays the same.
+
+| Situation | Work | Code release? |
+| --- | --- | --- |
+| New tenant on a Core already in use | Tenant file, credential, network access, test lookup | No |
+| New Core, JSON REST, one search path | The above, plus request and response mappings | No |
+| New Core that needs several calls or its own request signing | The above, plus a named adapter class | Yes |
+| New Core on SOAP or a message queue | The above, plus a named adapter class and a client library | Yes |
+
+- **Shared code:** a named adapter implements one operation, customer search. Token handling, timeouts, logging and error codes come from shared code.
+- **Same tests for every Core:** one suite covers found, joint account, none, several, timeout, rejected token and malformed response.
+- **Shared mappings:** once two tenants use the same Core product, move its mappings into a shared profile. Tenant files then hold only the URL and credential reference.
+- **Outside our control:** each institution still has to supply credentials, a network route and test accounts.
+
+## Authentication and tokens
+
+Two separate OAuth2 tokens are involved. Token A proves to the core-adapter that the caller is Check Risk Manager. Token B proves to the Core that the caller is the core-adapter, acting for one tenant.
+
+**[Insert image here: core-adapter-tokens.png]**
+
+### Token A: requests into the core-adapter
+
+1. Check Risk Manager gets token A from the identity provider with the client credentials grant, for audience `core-adapter`, scope `customers.search` and one tenant.
+2. It sends token A in the `Authorization` header over HTTPS with mutual TLS.
+3. The core-adapter checks the signature, issuer, audience, expiry and scope on every request. It uses the identity provider’s published signing keys, which it caches, so there is no extra network call per request.
+4. It reads the tenant ID from the token’s `tenant_id` claim and finds that tenant’s config.
+5. Token A stops there. It is never forwarded to the Core.
+
+A missing or invalid token returns 401. A wrong scope or a tenant with no config returns 403. Spring Security’s resource server support does the signature, issuer and expiry checks; the audience, scope and tenant checks need explicit configuration.
+
+### Token B: storing and reusing the Core’s tokens
+
+- **Store:** in memory in each core-adapter instance, keyed by tenant and scope. Never on disk, in config or in logs.
+- **Reuse:** every request for that tenant shares the token until 60 seconds before it expires.
+- **Renew:** one request fetches the new token while the others wait, which avoids a burst of token calls. The client credentials grant [normally has no refresh token](https://datatracker.ietf.org/doc/html/rfc6749#section-4.4.3), so renewing means requesting a new one.
+- **Rejected early:** if the Core returns 401, discard the token, get a new one and retry once.
+- **Restart:** the cache is lost and the next request fetches a new token.
+
+A shared cache such as Redis is worth adding only if a Core limits token requests or allows one active token at a time. Tokens in it must be encrypted.
+
+In Spring, `AuthorizedClientServiceOAuth2AuthorizedClientManager` provides the cache, with one client registration per tenant. Set a fixed principal name, because Spring [also keys cached tokens by principal](https://github.com/spring-projects/spring-security/issues/14991) and would otherwise fetch one per caller.
+
+Cores that use an API key or a client certificate instead of OAuth2 set a different `auth.type` and skip the token cache.
+
+## Card number decryption
+
+Check Risk Manager passes the encrypted card number through unchanged. Only the core-adapter can decrypt it, and it does so just before the Core call.
+
+1. **Encrypt:** the sender encrypts the number with the core-adapter’s public key and puts the result in `debitCardNumber`.
+2. **Check first:** the core-adapter validates token A, finds the tenant config and confirms that card lookup applies. If any of these fail, it never decrypts.
+3. **Decrypt:** the key ID in the header selects the private key, which never leaves the key service. The key service unwraps a one-time content key, and the core-adapter uses that to decrypt the number in memory.
+4. **Validate:** the core-adapter checks the tenant and time in the header, then checks that the result is a valid card number.
+5. **Send:** the clear number goes into the Core request over HTTPS. It is never cached, stored or returned, and is dropped when the lookup ends.
+
+### Proposed encryption format
+
+The value is a [JSON Web Encryption](https://datatracker.ietf.org/doc/html/rfc7516) string, so `debitCardNumber` stays a string and the schema does not change. Its header looks like this:
+
+```json
+{
+  "alg": "RSA-OAEP-256",
+  "enc": "A256GCM",
+  "kid": "core-adapter-card-2026-12",
+  "tenantId": "fi-001",
+  "iat": 1798650000
+}
+```
+
+- **Tamper protection:** the header is readable but integrity protected, so changing the tenant or time makes decryption fail.
+- **Replay:** reject a value more than 5 minutes old, or one whose `tenantId` differs from the tenant in token A.
+- **Algorithms:** accept only this `alg` and `enc` pair.
+- **Failures:** every decryption failure returns the same code and message, so a caller cannot probe for the cause.
+
+If the sender already encrypts another way, such as with keys held in the ATM’s hardware, steps 1 and 3 change and the rest stays the same.
+
+### Keys
+
+- **Storage:** the private key is held in a key service backed by a hardware security module and cannot be exported.
+- **Access:** only the core-adapter’s service identity can use it, and every use is audited.
+- **Separation:** each environment has its own key pair. Card keys belong to the core-adapter, so they are not in the tenant config.
+- **Rotation:** publish the new public key, keep both keys active until every sender has switched, then disable the old one. Encrypted numbers are not stored, so nothing needs re-encrypting.
+- **Latency:** the key service call counts toward `totalTimeoutMs`.
+
+## Contract
+
+Check Risk Manager calls the core-adapter’s existing customer search, `POST /coreAdapter/v1/customers/search`. Every tenant uses this contract, and the core-adapter translates it for each Core. The request and response schemas are the current core-adapter formats; the `status` values, error body and card encryption format are proposed.
+
+### Request
+
+```json
+{
+  "accountType": "string",
+  "customerId": "string",
+  "firstName": "string",
+  "lastName": "string",
+  "businessName": "string",
+  "accountNumber": "string",
+  "phoneNumber": "string",
+  "homePhone": "string",
+  "dateOfBirth": "string",
+  "driversLicenseNumber": "string",
+  "nationalId": "string",
+  "debitCardNumber": "string"
+}
+```
+
+This lookup fills only the fields its key needs. The rest are null or left out, and `nationalId` and `driversLicenseNumber` are never filled.
+
+| Lookup key | Fields filled |
+| --- | --- |
+| Account number | `accountNumber`, `accountType` |
+| Customer or member number | `customerId` |
+| Debit card | `debitCardNumber`, encrypted |
+| First and last name | `firstName`, `lastName`, plus `dateOfBirth` or `phoneNumber` |
+
+The schema has no tenant field, so the tenant comes from the access token. `debitCardNumber` always holds the encrypted value; a clear or masked number is rejected.
+
+Example for an ATM deposit:
+
+```http
+POST /coreAdapter/v1/customers/search
+Authorization: Bearer <token A, issued to Check Risk Manager>
+X-Correlation-Id: 7d0c5b1e-3c1a-4c55-9a53-0f6b8f1f2a10
+Content-Type: application/json
+
+{
+  "accountType": null,
+  "customerId": null,
+  "firstName": null,
+  "lastName": null,
+  "businessName": null,
+  "accountNumber": null,
+  "phoneNumber": null,
+  "homePhone": null,
+  "dateOfBirth": null,
+  "driversLicenseNumber": null,
+  "nationalId": null,
+  "debitCardNumber": "<encrypted card number>"
+}
+```
+
+For the sample tenant, the core-adapter decrypts the card number and sends this, shown with a test number:
+
+```http
+POST https://core-api.fi-001.example.com/v1/customers/search
+Authorization: Bearer <token B, issued by the Core>
+X-Correlation-Id: 7d0c5b1e-3c1a-4c55-9a53-0f6b8f1f2a10
+Content-Type: application/json
+
+{ "debitCardNumber": "4111111111111111" }
+```
+
+This sample Core uses the contract’s request field names. For a Core with different names, `requestMapping` in the tenant config maps them.
+
+### Response
+
+```json
+{
+  "relatedCustomers": [
+    {
+      "customer": {
+        "id": "string",
+        "firstName": "string",
+        "lastName": "string",
+        "dateOfBirth": "string",
+        "rimNo": 0,
+        "rimType": "string",
+        "company": "string",
+        "gender": "string",
+        "phone1Ext": 0,
+        "phone2Ext": 0,
+        "phone3Ext": 0,
+        "tinFormat": "string",
+        "ssn": "string",
+        "taxId": "string",
+        "address": {
+          "work": {
+            "address1": "string",
+            "address2": "string",
+            "address3": "string",
+            "city": "string",
+            "state": "string",
+            "zipCode": "string",
+            "country": "string"
+          }
+        },
+        "contactPreference": "string",
+        "email": { "personal": "string" },
+        "phone": {
+          "work": "string",
+          "home": "string",
+          "cell": "string",
+          "alternate": "string"
+        },
+        "occupation": "string",
+        "type": "string",
+        "additionalInfo": {}
+      },
+      "relationship": "string"
+    }
+  ],
+  "status": "string"
+}
+```
+
+Example when one customer is found:
+
+```json
+{
+  "relatedCustomers": [
+    {
+      "customer": {
+        "id": "C-48213",
+        "firstName": "Jane",
+        "lastName": "Doe"
+      },
+      "relationship": "PRIMARY_OWNER"
+    }
+  ],
+  "status": "FOUND"
+}
+```
+
+For this lookup, the core-adapter fills only the fields the Alloy workflow uses. It leaves out `ssn` and `taxId` unless that workflow is confirmed to need them.
+
+### Error response
+
+Every 4xx and 5xx response has the same body:
+
+```json
+{
+  "code": "CORE_TIMEOUT",
+  "message": "The Core did not respond in time.",
+  "correlationId": "7d0c5b1e-3c1a-4c55-9a53-0f6b8f1f2a10"
+}
+```
+
+The `message` is fixed text for each code and never repeats a submitted value or the Core’s own error text. The codes are listed under Match and failure handling.
+
+## Match and failure handling
+
+Only a confirmed match adds customer details to the Alloy request. The core-adapter never picks between several matches.
+
+| Result | HTTP | Status or code | core-adapter behavior |
+| --- | --- | --- | --- |
+| One customer, or the holders of one account | 200 | `FOUND` | Returns each holder with a `relationship` |
+| No customer | 200 | `NOT_FOUND` | Returns an empty list |
+| Several unrelated customers | 200 | `AMBIGUOUS` | Returns an empty list |
+| Lookup disabled, or no usable key in the request | 200 | `SKIPPED` | Does not call the Core |
+| Malformed request | 400 | `INVALID_REQUEST` | Does not call the Core |
+| Card number is clear, masked, expired or cannot be decrypted | 400 | `DECRYPTION_FAILED` | Does not call the Core or try another key; alerts support |
+| Missing, expired or invalid token | 401 | `UNAUTHORIZED` | Does not call the Core |
+| Wrong scope, or a tenant with no config | 403 | `FORBIDDEN` | Does not call the Core |
+| Fault inside the core-adapter | 500 | `INTERNAL_ERROR` | Alerts support |
+| Core returns a 4xx, or a response that does not fit the mapping | 502 | `CORE_ERROR` | On a 401, gets a new token and retries once; then alerts support |
+| Key service unavailable | 503 | `KEY_SERVICE_UNAVAILABLE` | Retries once if time remains; then alerts support |
+| Core connection error or 5xx, or circuit breaker open | 503 | `CORE_UNAVAILABLE` | Retries once if time remains; never while the breaker is open |
+| Core does not answer within `totalTimeoutMs` | 504 | `CORE_TIMEOUT` | No retry; the time is used up |
+
+For any result other than `FOUND` or `SKIPPED`, the `onFailure` setting decides what happens next. It belongs in Check Risk Manager’s own tenant settings, so it still applies when the core-adapter itself is down:
+
+- **`CONTINUE` (recommended default):** send the risk request to Alloy without customer details, with the lookup status attached so Alloy rules can weigh it.
+- **`HOLD`:** still call Alloy, but return at least an on-hold decision for the check.
+
+`CONTINUE` is recommended because `HOLD` would put every check on hold during a Core outage. The choice is a risk decision for each institution. `SKIPPED` always continues to Alloy without customer details.
+
+Repeated `CORE_UNAVAILABLE` or `CORE_TIMEOUT` results open a circuit breaker for that tenant only, so one slow Core does not delay deposits at the others.
+
+Retries happen in the core-adapter. Check Risk Manager retries only once, with a new token, after a 401.
+
+## Security
+
+- **Outbound calls:** a configurable URL could be pointed at an internal system. Allow only HTTPS hosts on the allow-list, and do not follow redirects.
+- **Config changes:** a second person approves changes to `baseUrl`, `tokenUrl` or `credentialRef`, and every change is audited.
+- **Storage:** customer details stay in memory for the length of the request. Only config and access tokens are cached, separately per tenant.
+
+### Card data and logs
+
+The core-adapter is in PCI DSS scope because [systems that decrypt card data are in scope](https://blog.pcisecuritystandards.org/faq-how-does-encrypted-cardholder-data-impact-pci-dss-scope). So are the key service and whichever system encrypts the number.
+
+Check Risk Manager carries only the encrypted number and holds no key. That may reduce its scope, but [encryption alone does not remove it](https://www.pcisecuritystandards.org/faq/articles/Frequently_Asked_Question/Is-encrypted-cardholder-data-in-scope-for-PCI-DSS), so a PCI assessor has to confirm.
+
+PCI DSS sets two limits that matter here. A stored card number [must be unreadable](https://www.pcisecuritystandards.org/faqs/1222/) (Requirement 3.5.1), and a log file is storage. A displayed one may show [at most the BIN and last four digits](https://pcisecuritystandards.org/faq/articles/Frequently_Asked_Question/how-can-an-entity-meet-pci-dss-requirements-for-pan-masking-and-truncation-if-it-has-migrated-to-8-digit-bins) without a documented business need (Requirement 3.4.1).
+
+| Where it could leak | Control |
+| --- | --- |
+| Request and response bodies | Body logging is off in every environment, including HTTP client and server debug logs |
+| Application logs | Only approved fields are logged: correlation ID, tenant, key type, encryption key ID, status, HTTP code, latency. The encrypted card number is not logged either |
+| Objects printed by code | The card number has its own type, whose `toString()` and logged form are masked |
+| Error messages | They name the field, never its value |
+| URLs and headers | Sensitive values travel only in the POST body; `Authorization` is redacted |
+| API gateway and tracing tools | Payload capture is off for this route |
+| Memory dumps | Off in production. Java cannot guarantee that a decrypted number is wiped from memory after use |
+
+- **Backstop:** a log filter masks any 13 to 19 digit number that passes the card checksum. It catches mistakes but does not replace the controls above.
+- **Release test:** send a test card number and a test SSN through the success, decryption failure, error and timeout paths. Fail the build if either appears in any log.
+- **Never accepted:** CVV, PIN and magnetic stripe data have no field in the contract.
+- **Other sensitive fields:** `ssn`, `taxId`, `nationalId`, `driversLicenseNumber`, `dateOfBirth` and account numbers are not card data, but follow the same logging rules.
+
+## Open questions
+
+The first question decides which systems must change before card lookup works.
+
+1. Which system encrypts the card number, in what format and with whose key? The Authorize call on the sequence slide carries only a masked number.
+2. Is the core-adapter already covered by a PCI DSS assessment?
+3. Do the Cores accept a clear card number over HTTPS, or do they expect their own encryption?
+4. Does `Account` in the ATM’s Authorize call hold the real account number, or only a type such as checking? Authorize runs before the NDC request, so the ATM may not know the number yet. If it holds only a type, account lookup cannot be the fallback for ATM deposits.
+5. Which customer fields does the Alloy workflow use?
+6. What customer details can TellerNow Server send with its risk request?
+7. Is the core-adapter the service meant by “Core Banking Adapter” on the “How It Works - ATM” slide, and which Cores does it already support?
+8. Which Cores come first, and does each offer a REST customer search at a single path? The design assumes so.
+9. Does the core-adapter run on Kubernetes, and does it already have a config source?
+10. How long does the ATM wait for the Authorize response? The Core lookup and the Alloy call must both fit inside it.
+11. Are the request and response schemas still current? The request comes from a page titled “Start ATM Session - Deprecated”.
+12. Does the `relatedCustomers` response belong to `/customers/search`? In the source it follows a different request, one that uses `accountSelector` with `bankNumber` and `internalClassifier`.
+13. Which `status` values does the core-adapter return today, and does it already have an error format?
+14. Which identity provider issues tokens for the core-adapter, and can it add a tenant claim?
