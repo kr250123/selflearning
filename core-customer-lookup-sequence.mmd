@@ -1,0 +1,24 @@
+sequenceDiagram
+    participant CH as ATM or TellerNow
+    participant CRM as Check Risk Manager
+    participant CA as core-adapter service
+    participant CFG as Tenant config
+    participant CORE as Core
+    participant RE as Risk Engine Adapter
+
+    CH->>CRM: 1 Risk request
+
+    rect rgb(232, 241, 252)
+        Note over CRM,CORE: New steps
+        CRM->>CA: 1a Find customer
+        CA->>CFG: 1b Find config
+        CFG-->>CA: Base URL, path
+        CA->>CA: 1c Decrypt data
+        CA->>CORE: 1d Search Core
+        CORE-->>CA: Core response
+        CA-->>CRM: 1e Match result
+    end
+
+    CRM->>RE: 2 Risk request + customer details
+    RE-->>CRM: 3 Risk decision
+    CRM-->>CH: 4 Decision
